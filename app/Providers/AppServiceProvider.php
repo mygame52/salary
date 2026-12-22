@@ -23,10 +23,17 @@ class AppServiceProvider extends ServiceProvider
      */
     public function boot(): void
     {
-        if (!app()->runningUnitTests() && ($appUrl = config('app.url'))) {
-            \Illuminate\Support\Facades\URL::forceRootUrl($appUrl);
-            if (str_starts_with($appUrl, 'https://')) {
-                \Illuminate\Support\Facades\URL::forceScheme('https');
+        if (!app()->runningUnitTests() && ($appUrl = rtrim((string) config('app.url'), '/'))) {
+            $parsedUrl = parse_url($appUrl);
+            $appHost = strtolower($parsedUrl['host'] ?? '');
+            $appPath = trim($parsedUrl['path'] ?? '', '/');
+            $isLocalDefault = in_array($appHost, ['localhost', '127.0.0.1'], true) && $appPath === '';
+
+            if (!$isLocalDefault) {
+                \Illuminate\Support\Facades\URL::forceRootUrl($appUrl);
+                if (str_starts_with($appUrl, 'https://')) {
+                    \Illuminate\Support\Facades\URL::forceScheme('https');
+                }
             }
         }
 
@@ -36,31 +43,6 @@ class AppServiceProvider extends ServiceProvider
         });
 
         \App\Models\ActivityLog::ensureSchemaExists();
-
-        // Auto-import gov_teachers_2569.csv once on the host database if not yet imported
-        if (!app()->runningUnitTests()) {
-            try {
-                if (\Illuminate\Support\Facades\Schema::hasTable('payroll_batches')
-                    && PayrollBatch::where('employee_type', 'พนักงานราชการ')->count() === 0
-                    && file_exists(storage_path('app/seed_data/gov_teachers_2569.csv'))
-                ) {
-                    @set_time_limit(300);
-                    $admin = User::where('role', 'admin')->first();
-                    app(\App\Services\PayrollImportService::class)->importFile(
-                        storage_path('app/seed_data/gov_teachers_2569.csv'),
-                        'พนักงานราชการ',
-                        9,
-                        2569,
-                        null,
-                        null,
-                        'gov_teachers_2569.csv',
-                        $admin ? $admin->id : 1
-                    );
-                }
-            } catch (\Throwable $e) {
-                // Ignore auto-seed errors
-            }
-        }
 
         View::composer('*', function ($view) {
             if (Auth::check() && Auth::user()->isAdmin()) {

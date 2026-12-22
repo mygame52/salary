@@ -1,6 +1,10 @@
 @php
     $ytd = $payslip->getYtdSummary();
-    $fundLabel = $payslip->employee_type === 'ข้าราชการ' ? 'กองทุน กบข. สะสม' : 'กองทุนสำรองเลี้ยงชีพสะสม';
+    $fundLabel = match ($payslip->employee_type) {
+        'ข้าราชการ' => 'กองทุน กบข. สะสม',
+        'ลูกจ้างประจำ' => 'กองทุน กสจ. สะสม',
+        default => 'กองทุนสำรองเลี้ยงชีพสะสม',
+    };
     $incomeCount = count($payslip->income_items ?? []);
     $deductCount = count($payslip->deduction_items ?? []);
     $maxItems = max($incomeCount, $deductCount, 6);

@@ -81,7 +81,7 @@ class PayrollController extends Controller
         if ($isConfirmOverwrite) {
             $data = $request->validate([
                 'temp_file_path' => ['required', 'string'],
-                'employee_type' => ['required', 'in:พนักงานราชการ,ข้าราชการ'],
+                'employee_type' => ['required', 'in:พนักงานราชการ,ข้าราชการ,ลูกจ้างประจำ'],
                 'month' => ['required', 'integer', 'between:1,12'],
                 'year_be' => ['required', 'integer', 'between:2550,2600'],
                 'period_text' => ['nullable', 'string', 'max:150'],
@@ -126,7 +126,7 @@ class PayrollController extends Controller
 
         $data = $request->validate([
             'payroll_file' => ['required', 'file', 'max:20480'],
-            'employee_type' => ['required', 'in:พนักงานราชการ,ข้าราชการ'],
+            'employee_type' => ['required', 'in:พนักงานราชการ,ข้าราชการ,ลูกจ้างประจำ'],
             'month' => ['required', 'integer', 'between:1,12'],
             'year_be' => ['required', 'integer', 'between:2550,2600'],
             'period_text' => ['nullable', 'string', 'max:150'],
@@ -255,7 +255,43 @@ class PayrollController extends Controller
             ->orderBy('level_or_district')
             ->pluck('level_or_district');
 
-        return view('payroll.batch-show', compact('batch', 'payslips', 'search', 'district', 'districts'));
+        $civilIncomeCols = [
+            ['label' => 'เงินเดือน', 'short' => 'เงินเดือน'],
+            ['label' => 'เงินประจำตำแหน่ง', 'short' => 'ประจำตำแหน่ง'],
+            ['label' => 'ค่าวิทยฐานะ', 'short' => 'วิทยฐานะ'],
+            ['label' => 'เงินค่าตอบแทนพิเศษ', 'short' => 'ตอบแทนพิเศษ'],
+            ['label' => 'ตกเบิก', 'short' => 'ตกเบิก'],
+            ['label' => 'ตกเบิกค่าตอบแทนพิเศษ', 'short' => 'ตกเบิกพิเศษ'],
+            ['label' => 'เงิน พ.ส.ร.', 'short' => 'พ.ส.ร.'],
+        ];
+
+        $civilDeductionCols = [
+            ['label' => 'ภาษีหัก ณ ที่จ่าย', 'short' => 'ภาษี'],
+            ['label' => 'ชพค.', 'short' => 'ชพค.'],
+            ['label' => 'ชพส.', 'short' => 'ชพส.'],
+            ['label' => 'สหกรณ์', 'short' => 'สหกรณ์'],
+            ['label' => 'ธ.ออมสิน', 'short' => 'ออมสิน'],
+            ['label' => 'ธ.อาคารสงเคราะห์', 'short' => 'ธอส.'],
+            ['label' => 'กบข.', 'short' => 'กบข.'],
+            ['label' => 'ธ.กรุงไทย', 'short' => 'กรุงไทย'],
+            ['label' => 'สหกรณ์อื่น', 'short' => 'สหกรณ์อื่น'],
+            ['label' => 'หนี้อื่นๆ', 'short' => 'หนี้อื่นๆ'],
+            ['label' => 'กบข. ส่วนเพิ่ม', 'short' => 'กบข.ส่วนเพิ่ม'],
+            ['label' => 'กยศ.', 'short' => 'กยศ.'],
+        ];
+
+        $viewMode = $request->query('view', $batch->employee_type === 'ข้าราชการ' ? 'detail' : 'summary');
+
+        return view('payroll.batch-show', compact(
+            'batch',
+            'payslips',
+            'search',
+            'district',
+            'districts',
+            'civilIncomeCols',
+            'civilDeductionCols',
+            'viewMode'
+        ));
     }
 
     public function updateBatch(Request $request, PayrollBatch $batch)
@@ -304,22 +340,120 @@ class PayrollController extends Controller
             $handle = fopen('php://output', 'w');
             // Write UTF-8 BOM for Microsoft Excel on Windows
             fprintf($handle, chr(0xEF) . chr(0xBB) . chr(0xBF));
-            fputcsv($handle, ['ลำดับ', 'ชื่อ-สกุล', 'ประเภทบุคลากร', 'ตำแหน่ง', 'อำเภอ/สังกัด', 'เลขประจำตัว 13 หลัก', 'เลขบัญชีธนาคาร', 'รวมรายรับ (บาท)', 'รวมรายหัก (บาท)', 'ยอดรับสุทธิ (บาท)', 'หมายเหตุ']);
 
-            foreach ($batch->payslips()->orderBy('seq_no')->get() as $idx => $slip) {
-                fputcsv($handle, [
-                    $slip->seq_no ?: ($idx + 1),
-                    $slip->full_name,
-                    $slip->employee_type,
-                    $slip->position,
-                    $slip->level_or_district,
-                    $slip->citizen_id,
-                    $slip->bank_account,
-                    number_format((float) $slip->total_income, 2, '.', ''),
-                    number_format((float) $slip->total_deduction, 2, '.', ''),
-                    number_format((float) $slip->net_pay, 2, '.', ''),
-                    $slip->remark,
-                ]);
+            if ($batch->employee_type === 'ข้าราชการ') {
+                $incomeLabels = [
+                    'เงินเดือน',
+                    'เงินประจำตำแหน่ง',
+                    'ค่าวิทยฐานะ',
+                    'เงินค่าตอบแทนพิเศษ',
+                    'ตกเบิก',
+                    'ตกเบิกค่าตอบแทนพิเศษ',
+                    'เงิน พ.ส.ร.',
+                ];
+                $deductionLabels = [
+                    'ภาษีหัก ณ ที่จ่าย',
+                    'ชพค.',
+                    'ชพส.',
+                    'สหกรณ์',
+                    'ธ.ออมสิน',
+                    'ธ.อาคารสงเคราะห์',
+                    'กบข.',
+                    'ธ.กรุงไทย',
+                    'สหกรณ์อื่น',
+                    'หนี้อื่นๆ',
+                    'กบข. ส่วนเพิ่ม',
+                    'กยศ.',
+                ];
+
+                fputcsv($handle, array_merge(
+                    ['เลขประจำตำแหน่ง', 'ลำดับ', 'ชื่อ-สกุล', 'ระดับ', 'เลขประจำตัว 13 หลัก', 'เลขบัญชีธนาคาร'],
+                    $incomeLabels,
+                    ['รวมรายรับ'],
+                    $deductionLabels,
+                    ['รวมรายจ่าย', 'รับจริง', 'หมายเหตุ']
+                ));
+
+                $colTotalsIncome = array_fill_keys($incomeLabels, 0.0);
+                $colTotalsDeduct = array_fill_keys($deductionLabels, 0.0);
+                $sumInc = 0.0;
+                $sumDed = 0.0;
+                $sumNet = 0.0;
+
+                foreach ($batch->payslips()->with('user')->orderBy('seq_no')->orderBy('id')->get() as $idx => $slip) {
+                    $incMap = [];
+                    foreach ($slip->income_items ?? [] as $it) {
+                        $lbl = $it['label'] ?? '';
+                        $incMap[$lbl] = ($incMap[$lbl] ?? 0) + (float) ($it['amount'] ?? 0);
+                    }
+                    $dedMap = [];
+                    foreach ($slip->deduction_items ?? [] as $it) {
+                        $lbl = $it['label'] ?? '';
+                        $dedMap[$lbl] = ($dedMap[$lbl] ?? 0) + (float) ($it['amount'] ?? 0);
+                    }
+
+                    $row = [
+                        $slip->position_number ?: '',
+                        $slip->seq_no ?: ($idx + 1),
+                        $slip->full_name,
+                        $slip->level_or_district,
+                        $slip->display_citizen_id !== '-' ? "'{$slip->display_citizen_id}" : '',
+                        $slip->bank_account ? "'{$slip->bank_account}" : '',
+                    ];
+
+                    foreach ($incomeLabels as $lbl) {
+                        $v = $incMap[$lbl] ?? 0.0;
+                        $colTotalsIncome[$lbl] += $v;
+                        $row[] = $v > 0 ? number_format($v, 2, '.', '') : '';
+                    }
+                    $sumInc += (float) $slip->total_income;
+                    $row[] = number_format((float) $slip->total_income, 2, '.', '');
+
+                    foreach ($deductionLabels as $lbl) {
+                        $v = $dedMap[$lbl] ?? 0.0;
+                        $colTotalsDeduct[$lbl] += $v;
+                        $row[] = $v > 0 ? number_format($v, 2, '.', '') : '';
+                    }
+                    $sumDed += (float) $slip->total_deduction;
+                    $sumNet += (float) $slip->net_pay;
+                    $row[] = number_format((float) $slip->total_deduction, 2, '.', '');
+                    $row[] = number_format((float) $slip->net_pay, 2, '.', '');
+                    $row[] = $slip->remark;
+
+                    fputcsv($handle, $row);
+                }
+
+                // Grand totals row
+                $totalRow = ['', '', 'รวมทั้งสิ้น', '', '', ''];
+                foreach ($incomeLabels as $lbl) {
+                    $totalRow[] = number_format($colTotalsIncome[$lbl], 2, '.', '');
+                }
+                $totalRow[] = number_format($sumInc, 2, '.', '');
+                foreach ($deductionLabels as $lbl) {
+                    $totalRow[] = number_format($colTotalsDeduct[$lbl], 2, '.', '');
+                }
+                $totalRow[] = number_format($sumDed, 2, '.', '');
+                $totalRow[] = number_format($sumNet, 2, '.', '');
+                $totalRow[] = '';
+                fputcsv($handle, $totalRow);
+            } else {
+                fputcsv($handle, ['ลำดับ', 'ชื่อ-สกุล', 'ประเภทบุคลากร', 'ตำแหน่ง', 'อำเภอ/สังกัด', 'เลขประจำตัว 13 หลัก', 'เลขบัญชีธนาคาร', 'รวมรายรับ (บาท)', 'รวมรายหัก (บาท)', 'ยอดรับสุทธิ (บาท)', 'หมายเหตุ']);
+
+                foreach ($batch->payslips()->orderBy('seq_no')->orderBy('id')->get() as $idx => $slip) {
+                    fputcsv($handle, [
+                        $slip->seq_no ?: ($idx + 1),
+                        $slip->full_name,
+                        $slip->employee_type,
+                        $slip->position,
+                        $slip->level_or_district,
+                        $slip->citizen_id,
+                        $slip->bank_account,
+                        number_format((float) $slip->total_income, 2, '.', ''),
+                        number_format((float) $slip->total_deduction, 2, '.', ''),
+                        number_format((float) $slip->net_pay, 2, '.', ''),
+                        $slip->remark,
+                    ]);
+                }
             }
             fclose($handle);
         }, 200, $headers);

@@ -41,7 +41,8 @@ class PayrollImportService
         ?string $customPeriodText = null,
         ?string $customPayDateText = null,
         ?string $originalFilename = null,
-        ?int $uploadedBy = null
+        ?int $uploadedBy = null,
+        bool $appendToExisting = false
     ): array {
         $ext = strtolower(pathinfo($originalFilename ?: $filePath, PATHINFO_EXTENSION));
 
@@ -72,7 +73,8 @@ class PayrollImportService
                 $customPeriodText,
                 $customPayDateText,
                 $originalFilename,
-                $uploadedBy
+                $uploadedBy,
+                $appendToExisting
             );
             foreach ($imported as $b) {
                 $batches[$b->id] = $b;
@@ -173,36 +175,28 @@ class PayrollImportService
         $yearBe = (int) $section['year_be'];
 
         $headerRowIdx = null;
+        $preHeaderText = '';
         foreach ($rows as $idx => $row) {
             $joined = implode('|', array_map(fn ($c) => trim((string) $c), $row));
             if (str_contains($joined, 'รวมรายรับ') || str_contains($joined, 'รวมเบิก')) {
                 $headerRowIdx = $idx;
-                if (str_contains($joined, 'รวมรายรับ')) {
+                if (str_contains($joined, 'ค่าจ้าง') || str_contains($preHeaderText, 'ค่าจ้างประจำ') || str_contains($preHeaderText, 'แบบ 4340')) {
+                    $employeeType = 'ลูกจ้างประจำ';
+                } elseif (str_contains($joined, 'รวมรายรับ')) {
                     $employeeType = 'ข้าราชการ';
                 } elseif (str_contains($joined, 'รวมเบิก')) {
                     $employeeType = 'พนักงานราชการ';
                 }
                 break;
             }
+            $preHeaderText .= ' ' . $joined;
         }
 
         if ($headerRowIdx === null) {
             return null;
         }
 
-        $header1 = $rows[$headerRowIdx] ?? [];
-        $header2 = $rows[$headerRowIdx + 1] ?? [];
-        $isTwoRowHeader = !is_numeric(trim((string) ($header2[0] ?? ''))) && !is_numeric(trim((string) ($header2[1] ?? '')));
-
-        $combinedHeaders = [];
-        $maxCols = max(count($header1), count($header2));
-        for ($c = 0; $c < $maxCols; $c++) {
-            $h1 = trim(preg_replace('/\s+/u', ' ', (string) ($header1[$c] ?? '')));
-            $h2 = $isTwoRowHeader ? trim(preg_replace('/\s+/u', ' ', (string) ($header2[$c] ?? ''))) : '';
-            $combinedHeaders[$c] = trim($h1 . ' ' . $h2);
-        }
-
-        $dataStartIdx = $isTwoRowHeader ? $headerRowIdx + 2 : $headerRowIdx + 1;
+        [$combinedHeaders, $dataStartIdx] = $this->extractHeadersAndDataStart($rows, $headerRowIdx);
         $namesSeen = [];
         $duplicateNames = [];
         $count = 0;
@@ -211,9 +205,11 @@ class PayrollImportService
 
         for ($i = $dataStartIdx; $i < count($rows); $i++) {
             $row = $rows[$i];
-            $parsed = $employeeType === 'ข้าราชการ'
-                ? $this->parseCivilServantRow($row, $combinedHeaders)
-                : $this->parseGovEmployeeRow($row, $combinedHeaders);
+            $parsed = match ($employeeType) {
+                'ข้าราชการ' => $this->parseCivilServantRow($row, $combinedHeaders),
+                'ลูกจ้างประจำ' => $this->parsePermanentEmployeeRow($row, $combinedHeaders),
+                default => $this->parseGovEmployeeRow($row, $combinedHeaders),
+            };
 
             if (!$parsed) {
                 continue;
@@ -274,7 +270,8 @@ class PayrollImportService
         ?string $customPeriodText = null,
         ?string $customPayDateText = null,
         ?string $originalFilename = null,
-        ?int $uploadedBy = null
+        ?int $uploadedBy = null,
+        bool $appendToExisting = false
     ): array {
         $sections = $this->splitIntoSections($rows, $defaultEmployeeType, $defaultMonth, $defaultYearBe);
         $createdBatches = [];
@@ -285,7 +282,8 @@ class PayrollImportService
                 $customPeriodText,
                 $customPayDateText,
                 $originalFilename,
-                $uploadedBy
+                $uploadedBy,
+                $appendToExisting
             );
             if ($batch) {
                 $createdBatches[] = $batch;
@@ -309,15 +307,17 @@ class PayrollImportService
         foreach ($rows as $rowIndex => $row) {
             $lineText = implode(' ', array_map(fn ($v) => trim((string) $v), $row));
 
-            if (preg_match('/(เงินเดือนข้าราชการ|ค่าตอบแทนพนักงานราชการ).*?ประจำเดือน\s*([^\s0-9]+)\s*(\d{4})/u', $lineText, $m)) {
+            if (preg_match('/(เงินเดือนข้าราชการ|ค่าตอบแทนพนักงานราชการ|ค่าจ้างประจำ).*?ประจำเดือน\s*([^\s0-9]+)\s*(\d{4})/u', $lineText, $m)) {
                 if (!empty($currentRows)) {
                     $sections[] = array_merge($currentMeta, ['rows' => $currentRows]);
                     $currentRows = [];
                 }
 
-                $type = str_contains($m[1], 'ข้าราชการ') && !str_contains($m[1], 'พนักงานราชการ')
-                    ? 'ข้าราชการ'
-                    : 'พนักงานราชการ';
+                $type = match (true) {
+                    str_contains($m[1], 'ค่าจ้างประจำ') => 'ลูกจ้างประจำ',
+                    str_contains($m[1], 'ข้าราชการ') && !str_contains($m[1], 'พนักงานราชการ') => 'ข้าราชการ',
+                    default => 'พนักงานราชการ',
+                };
                 $monthName = trim($m[2]);
                 $monthNum = self::$thaiMonthMap[$monthName] ?? $defaultMonth;
                 $yearBe = (int) $m[3];
@@ -328,6 +328,13 @@ class PayrollImportService
                     'year_be' => $yearBe,
                     'has_explicit_period' => true,
                 ];
+            } elseif (preg_match('/ประจำเดือน\s*([^\s0-9]+)\s*(\d{4})/u', $lineText, $m) && !$currentMeta['has_explicit_period']) {
+                $monthName = trim($m[1]);
+                if (isset(self::$thaiMonthMap[$monthName])) {
+                    $currentMeta['month'] = self::$thaiMonthMap[$monthName];
+                    $currentMeta['year_be'] = (int) $m[2];
+                    $currentMeta['has_explicit_period'] = true;
+                }
             }
 
             $currentRows[] = $row;
@@ -345,7 +352,8 @@ class PayrollImportService
         ?string $customPeriodText,
         ?string $customPayDateText,
         ?string $originalFilename,
-        ?int $uploadedBy
+        ?int $uploadedBy,
+        bool $appendToExisting = false
     ): ?PayrollBatch {
         $rows = $section['rows'];
         $employeeType = $section['employee_type'];
@@ -354,46 +362,49 @@ class PayrollImportService
 
         // Detect header row
         $headerRowIdx = null;
+        $preHeaderText = '';
         foreach ($rows as $idx => $row) {
             $joined = implode('|', array_map(fn ($c) => trim((string) $c), $row));
             if (str_contains($joined, 'รวมรายรับ') || str_contains($joined, 'รวมเบิก')) {
                 $headerRowIdx = $idx;
-                if (str_contains($joined, 'รวมรายรับ')) {
+                if (str_contains($joined, 'ค่าจ้าง') || str_contains($preHeaderText, 'ค่าจ้างประจำ') || str_contains($preHeaderText, 'แบบ 4340')) {
+                    $employeeType = 'ลูกจ้างประจำ';
+                } elseif (str_contains($joined, 'รวมรายรับ')) {
                     $employeeType = 'ข้าราชการ';
                 } elseif (str_contains($joined, 'รวมเบิก')) {
                     $employeeType = 'พนักงานราชการ';
                 }
                 break;
             }
+            $preHeaderText .= ' ' . $joined;
         }
 
         if ($headerRowIdx === null) {
             return null;
         }
 
-        $header1 = $rows[$headerRowIdx] ?? [];
-        $header2 = $rows[$headerRowIdx + 1] ?? [];
+        [$combinedHeaders, $dataStartIdx] = $this->extractHeadersAndDataStart($rows, $headerRowIdx);
 
-        // Check if header2 is actually a subheader row or already data
-        $firstColH2 = trim((string) ($header2[0] ?? ''));
-        $secondColH2 = trim((string) ($header2[1] ?? ''));
-        $isTwoRowHeader = !is_numeric($firstColH2) && !is_numeric($secondColH2);
-
-        $combinedHeaders = [];
-        $maxCols = max(count($header1), count($header2));
-        for ($c = 0; $c < $maxCols; $c++) {
-            $h1 = trim(preg_replace('/\s+/u', ' ', (string) ($header1[$c] ?? '')));
-            $h2 = $isTwoRowHeader ? trim(preg_replace('/\s+/u', ' ', (string) ($header2[$c] ?? ''))) : '';
-            $combined = trim($h1 . ' ' . $h2);
-            $combinedHeaders[$c] = $combined;
+        // Pre-parse rows so empty/non-payroll sheets never overwrite or create blank batches
+        $parsedRows = [];
+        for ($i = $dataStartIdx; $i < count($rows); $i++) {
+            $row = $rows[$i];
+            $parsed = match ($employeeType) {
+                'ข้าราชการ' => $this->parseCivilServantRow($row, $combinedHeaders),
+                'ลูกจ้างประจำ' => $this->parsePermanentEmployeeRow($row, $combinedHeaders),
+                default => $this->parseGovEmployeeRow($row, $combinedHeaders),
+            };
+            if ($parsed) {
+                $parsedRows[] = $parsed;
+            }
         }
 
-        $dataStartIdx = $isTwoRowHeader ? $headerRowIdx + 2 : $headerRowIdx + 1;
+        if (empty($parsedRows)) {
+            return null;
+        }
 
         return DB::transaction(function () use (
-            $rows,
-            $dataStartIdx,
-            $combinedHeaders,
+            $parsedRows,
             $employeeType,
             $month,
             $yearBe,
@@ -401,7 +412,8 @@ class PayrollImportService
             $customPeriodText,
             $customPayDateText,
             $originalFilename,
-            $uploadedBy
+            $uploadedBy,
+            $appendToExisting
         ) {
             $monthName = PayrollBatch::thaiMonths()[$month] ?? 'มกราคม';
             $periodText = (!$section['has_explicit_period'] && $customPeriodText)
@@ -427,34 +439,32 @@ class PayrollImportService
                 ]
             );
 
-            // Clear old payslips in this batch before re-importing
-            $batch->payslips()->delete();
+            // Clear old payslips in this batch before re-importing unless appending
+            $seqOffset = 0;
+            if (!$appendToExisting) {
+                $batch->payslips()->delete();
+            } else {
+                $seqOffset = (int) $batch->payslips()->max('seq_no');
+            }
 
-            $count = 0;
-            $sumIncome = 0;
-            $sumDeduction = 0;
-            $sumNet = 0;
-
-            for ($i = $dataStartIdx; $i < count($rows); $i++) {
-                $row = $rows[$i];
-                $parsed = $employeeType === 'ข้าราชการ'
-                    ? $this->parseCivilServantRow($row, $combinedHeaders)
-                    : $this->parseGovEmployeeRow($row, $combinedHeaders);
-
-                if (!$parsed) {
-                    continue;
-                }
-
+            $inserted = 0;
+            foreach ($parsedRows as $parsed) {
                 $user = $this->findOrCreateEmployeeUser($parsed, $employeeType);
 
+                // If appending, replace any existing slip for the same user in this batch to avoid duplicates
+                if ($appendToExisting) {
+                    $batch->payslips()->where('user_id', $user->id)->delete();
+                }
+
+                $inserted++;
                 Payslip::create([
                     'payroll_batch_id' => $batch->id,
                     'user_id' => $user->id,
-                    'seq_no' => $parsed['seq_no'],
+                    'seq_no' => $appendToExisting ? ($seqOffset + $inserted) : $parsed['seq_no'],
                     'position_number' => $parsed['position_number'],
                     'full_name' => $parsed['full_name'],
                     'employee_type' => $employeeType,
-                    'position' => $user->position ?: $parsed['position'],
+                    'position' => $parsed['position'] ?: $user->position,
                     'level_or_district' => $parsed['level_or_district'],
                     'citizen_id' => $user->citizen_id,
                     'bank_account' => $parsed['bank_account'] ?: $user->bank_account,
@@ -466,21 +476,20 @@ class PayrollImportService
                     'net_pay' => $parsed['net_pay'],
                     'remark' => $parsed['remark'],
                 ]);
-
-                $count++;
-                $sumIncome += $parsed['total_income'];
-                $sumDeduction += $parsed['total_deduction'];
-                $sumNet += $parsed['net_pay'];
             }
 
+            $totals = $batch->payslips()
+                ->selectRaw('COUNT(*) as cnt, COALESCE(SUM(total_income), 0) as inc, COALESCE(SUM(total_deduction), 0) as ded, COALESCE(SUM(net_pay), 0) as net')
+                ->first();
+
             $batch->update([
-                'total_employees' => $count,
-                'total_income' => round($sumIncome, 2),
-                'total_deduction' => round($sumDeduction, 2),
-                'total_net_pay' => round($sumNet, 2),
+                'total_employees' => (int) ($totals->cnt ?? 0),
+                'total_income' => round((float) ($totals->inc ?? 0), 2),
+                'total_deduction' => round((float) ($totals->ded ?? 0), 2),
+                'total_net_pay' => round((float) ($totals->net ?? 0), 2),
             ]);
 
-            return $count > 0 ? $batch : null;
+            return $batch->total_employees > 0 ? $batch : null;
         });
     }
 
@@ -553,6 +562,17 @@ class PayrollImportService
         }
 
         $bankAccount = $this->cleanBankAccount($row[$netPayIdx + 4] ?? '');
+        // Guard against mismatched account holder name copied from another row
+        if ($name3 && $fullName && $bankAccount) {
+            $nCore = preg_replace('/^(นางสาว|นาง|นาย|ว่าที่\s*ร\.?ต\.?(?:หญิง)?|น\.?ส\.?)\s*/u', '', $fullName);
+            $aCore = preg_replace('/^(นางสาว|นาง|นาย|ว่าที่\s*ร\.?ต\.?(?:หญิง)?|น\.?ส\.?)\s*/u', '', $name3);
+            $nFirst = preg_split('/\s+/u', trim($nCore))[0] ?? '';
+            $aFirst = preg_split('/\s+/u', trim($aCore))[0] ?? '';
+            if ($nFirst !== '' && $aFirst !== '' && mb_substr($nFirst, 0, 3) !== mb_substr($aFirst, 0, 3)) {
+                $bankAccount = null;
+                $name3 = $fullName;
+            }
+        }
         $remarkParts = [];
         for ($c = $netPayIdx + 6; $c <= $netPayIdx + 8; $c++) {
             $r = trim((string) ($row[$c] ?? ''));
@@ -579,6 +599,141 @@ class PayrollImportService
         ];
     }
 
+    protected function extractHeadersAndDataStart(array $rows, int $headerRowIdx): array
+    {
+        $headerRows = [$rows[$headerRowIdx] ?? []];
+        $dataStartIdx = $headerRowIdx + 1;
+
+        // Combine up to 2 additional sub-header rows while they don't look like numeric data rows
+        for ($offset = 1; $offset <= 2; $offset++) {
+            $candidate = $rows[$headerRowIdx + $offset] ?? null;
+            if ($candidate === null) {
+                break;
+            }
+            $c0 = trim((string) ($candidate[0] ?? ''));
+            $c1 = trim((string) ($candidate[1] ?? ''));
+            $c2 = trim((string) ($candidate[2] ?? ''));
+            if (is_numeric($c0) || is_numeric($c1)) {
+                break;
+            }
+            // If row is completely blank, still advance dataStartIdx past it
+            $nonEmpty = array_filter($candidate, fn ($v) => trim((string) $v) !== '');
+            if (empty($nonEmpty)) {
+                $dataStartIdx = $headerRowIdx + $offset + 1;
+                continue;
+            }
+            $headerRows[] = $candidate;
+            $dataStartIdx = $headerRowIdx + $offset + 1;
+        }
+
+        $maxCols = max(array_map('count', $headerRows));
+        $combinedHeaders = [];
+        for ($c = 0; $c < $maxCols; $c++) {
+            $parts = [];
+            foreach ($headerRows as $hr) {
+                $val = trim(preg_replace('/\s+/u', ' ', (string) ($hr[$c] ?? '')));
+                if ($val !== '') {
+                    $parts[] = $val;
+                }
+            }
+            $combinedHeaders[$c] = implode(' ', $parts);
+        }
+
+        return [$combinedHeaders, $dataStartIdx];
+    }
+
+    protected function parsePermanentEmployeeRow(array $row, array $headers): ?array
+    {
+        $totalIncomeIdx = null;
+        $totalDeductIdx = null;
+        $netPayIdx = null;
+
+        foreach ($headers as $idx => $h) {
+            if (str_contains($h, 'รวมรายรับ')) {
+                $totalIncomeIdx = $idx;
+            } elseif (str_contains($h, 'รวมรายจ่าย')) {
+                $totalDeductIdx = $idx;
+            } elseif (str_contains($h, 'รับจริง')) {
+                $netPayIdx = $idx;
+            }
+        }
+
+        if ($totalIncomeIdx === null || $totalDeductIdx === null || $netPayIdx === null) {
+            return null;
+        }
+
+        $seqNo = (int) $this->toFloat($row[0] ?? 0);
+        $posNo = $this->cleanIntString($row[1] ?? '');
+        $fullName = $this->cleanName($row[2] ?? '');
+
+        if (!$fullName || str_contains($fullName, 'รวม')) {
+            return null;
+        }
+
+        $totalIncome = $this->toFloat($row[$totalIncomeIdx] ?? 0);
+        $totalDeduction = $this->toFloat($row[$totalDeductIdx] ?? 0);
+        $netPay = $this->toFloat($row[$netPayIdx] ?? 0);
+
+        if ($totalIncome <= 0 && $netPay <= 0) {
+            return null;
+        }
+
+        // Income items: columns 3 .. $totalIncomeIdx - 1
+        $incomeItems = [];
+        for ($c = 3; $c < $totalIncomeIdx; $c++) {
+            $val = $this->toFloat($row[$c] ?? 0);
+            if ($val > 0) {
+                $incomeItems[] = [
+                    'label' => $this->normalizeIncomeLabel($headers[$c] ?? 'ค่าจ้างประจำ'),
+                    'amount' => round($val, 2),
+                ];
+            }
+        }
+
+        // Deduction items: columns ($totalIncomeIdx + 1) .. ($totalDeductIdx - 1)
+        $deductionItems = [];
+        for ($c = $totalIncomeIdx + 1; $c < $totalDeductIdx; $c++) {
+            $val = $this->toFloat($row[$c] ?? 0);
+            if ($val > 0) {
+                $deductionItems[] = [
+                    'label' => $this->normalizeDeductionLabel($headers[$c] ?? 'รายจ่ายอื่นๆ'),
+                    'amount' => round($val, 2),
+                ];
+            }
+        }
+
+        // Bank account & account name after $netPayIdx
+        $accountName = $fullName;
+        $bankAccount = null;
+        for ($c = $netPayIdx + 1; $c < count($row); $c++) {
+            $cleanAcc = $this->cleanBankAccount($row[$c] ?? '');
+            if ($cleanAcc && strlen($cleanAcc) >= 10) {
+                $bankAccount = $cleanAcc;
+                $prevName = $this->cleanName($row[$c - 1] ?? '');
+                if ($prevName && !is_numeric(str_replace([',', '.'], '', $prevName))) {
+                    $accountName = $prevName;
+                }
+                break;
+            }
+        }
+
+        return [
+            'seq_no' => $seqNo ?: null,
+            'position_number' => $posNo ?: null,
+            'full_name' => $fullName,
+            'account_name' => $accountName,
+            'position' => 'ลูกจ้างประจำ',
+            'level_or_district' => 'สำนักงาน สกร.จังหวัด',
+            'bank_account' => $bankAccount,
+            'income_items' => $incomeItems,
+            'deduction_items' => $deductionItems,
+            'total_income' => round($totalIncome, 2),
+            'total_deduction' => round($totalDeduction, 2),
+            'net_pay' => round($netPay, 2),
+            'remark' => null,
+        ];
+    }
+
     protected function parseGovEmployeeRow(array $row, array $headers): ?array
     {
         $seqRaw = trim((string) ($row[0] ?? ''));
@@ -589,59 +744,116 @@ class PayrollImportService
         }
 
         $seqNo = (int) $this->toFloat($seqRaw);
-        $district = trim((string) ($row[2] ?? ''));
 
-        $salary = $this->toFloat($row[3] ?? 0);
-        $retroPay = $this->toFloat($row[4] ?? 0);
-        $totalIncome = $this->toFloat($row[5] ?? 0);
+        // Dynamically detect key columns from headers
+        $totalIncomeIdx = null;
+        $totalDeductIdx = null;
+        $netPayIdx = null;
+        $districtColIdx = null;
+        $salaryStartIdx = null;
 
-        $totalDeduction = $this->toFloat($row[14] ?? 0);
-        $netPay = $this->toFloat($row[15] ?? 0);
+        foreach ($headers as $idx => $h) {
+            if ($totalIncomeIdx === null && str_contains($h, 'รวมเบิก')) {
+                $totalIncomeIdx = $idx;
+            } elseif ($totalDeductIdx === null && str_contains($h, 'รวมจ่าย')) {
+                $totalDeductIdx = $idx;
+            } elseif ($netPayIdx === null && str_contains($h, 'คงเหลือ')) {
+                $netPayIdx = $idx;
+            } elseif ($districtColIdx === null && str_contains($h, 'อำเภอ')) {
+                $districtColIdx = $idx;
+            } elseif ($salaryStartIdx === null && $idx >= 3 && (str_contains($h, 'ค่าตอบแทน') || str_contains($h, 'เงินเดือน'))) {
+                $salaryStartIdx = $idx;
+            }
+        }
+
+        // Skip non-payroll adjustment tables (e.g. ตกเบิกพิเศษ without รวมจ่าย)
+        if ($totalIncomeIdx === null || $totalDeductIdx === null) {
+            return null;
+        }
+
+        $netPayIdx ??= ($totalDeductIdx + 1);
+        $salaryStartIdx ??= ($districtColIdx !== null ? $districtColIdx + 1 : 3);
+
+        $col2 = trim((string) ($row[2] ?? ''));
+        if ($districtColIdx !== null) {
+            // 4-column prefix: Seq, Name, Position (col 2), District (col 3)
+            $position = $col2 ?: 'พนักงานราชการ';
+            $district = trim((string) ($row[$districtColIdx] ?? ''));
+        } elseif ($col2 === 'พนักงานราชการ' || str_contains($col2, 'นัก') || str_contains($col2, 'ครู') || str_contains($col2, 'บรรณารักษ์') || str_contains($col2, 'เจ้าพนักงาน')) {
+            $position = $col2;
+            $district = 'สำนักงาน สกร.จังหวัด';
+        } else {
+            // Col 2 contains district name (e.g. ขนอม, จุฬาภรณ์, ฉวาง)
+            $position = 'ครูตำบล';
+            $district = $col2;
+        }
+
+        $totalIncome = $this->toFloat($row[$totalIncomeIdx] ?? 0);
+        $totalDeduction = $this->toFloat($row[$totalDeductIdx] ?? 0);
+        $netPay = $this->toFloat($row[$netPayIdx] ?? 0);
 
         if ($totalIncome <= 0 && $netPay <= 0) {
             return null;
         }
 
+        // Income items: $salaryStartIdx .. $totalIncomeIdx - 1
         $incomeItems = [];
-        if ($salary > 0) {
-            $incomeItems[] = ['label' => 'เงินเดือน', 'amount' => round($salary, 2)];
-        }
-        if ($retroPay > 0) {
-            $incomeItems[] = ['label' => 'ตกเบิก', 'amount' => round($retroPay, 2)];
+        for ($c = $salaryStartIdx; $c < $totalIncomeIdx; $c++) {
+            $val = $this->toFloat($row[$c] ?? 0);
+            if ($val > 0) {
+                $hLabel = $headers[$c] ?? '';
+                $label = str_contains($hLabel, 'ตกเบิก') ? 'ตกเบิก' : 'ค่าตอบแทน';
+                $incomeItems[] = ['label' => $label, 'amount' => round($val, 2)];
+            }
         }
 
-        $deductionMap = [
-            6 => 'เงินสมทบ 5%',
-            7 => 'ชพค.',
-            8 => 'ชพส.',
-            9 => 'สหกรณ์',
-            10 => 'บังคับคดี',
-            11 => 'ธ.อาคารสงเคราะห์',
-            12 => 'ธ.ออมสิน',
-            13 => 'กยศ.',
-        ];
-
+        // Deduction items: ($totalIncomeIdx + 1) .. ($totalDeductIdx - 1)
         $deductionItems = [];
-        foreach ($deductionMap as $colIdx => $label) {
-            $val = $this->toFloat($row[$colIdx] ?? 0);
+        for ($c = $totalIncomeIdx + 1; $c < $totalDeductIdx; $c++) {
+            $val = $this->toFloat($row[$c] ?? 0);
             if ($val > 0) {
                 $deductionItems[] = [
-                    'label' => $label,
+                    'label' => $this->normalizeDeductionLabel($headers[$c] ?? 'รายจ่ายอื่นๆ'),
                     'amount' => round($val, 2),
                 ];
             }
         }
 
-        $accountName = $this->cleanName($row[18] ?? '');
-        $bankAccount = $this->cleanBankAccount($row[19] ?? '');
-        $remark = trim((string) ($row[21] ?? ''));
+        // Locate bank account & account name dynamically after $netPayIdx
+        $accountName = $fullName;
+        $bankAccount = null;
+        $bankColIdx = null;
+        for ($c = $netPayIdx + 1; $c < count($row); $c++) {
+            $cleanAcc = $this->cleanBankAccount($row[$c] ?? '');
+            if ($cleanAcc && strlen($cleanAcc) >= 10) {
+                $bankAccount = $cleanAcc;
+                $bankColIdx = $c;
+                $prevName = $this->cleanName($row[$c - 1] ?? '');
+                if ($prevName && !is_numeric(str_replace([',', '.'], '', $prevName))) {
+                    $accountName = $prevName;
+                }
+                break;
+            }
+        }
+
+        // Remark is typically 2 columns after bank account (after transfer amount)
+        $remark = '';
+        if ($bankColIdx !== null) {
+            for ($c = $bankColIdx + 2; $c < min(count($row), $bankColIdx + 5); $c++) {
+                $txt = trim((string) ($row[$c] ?? ''));
+                if ($txt !== '' && !is_numeric(str_replace([',', '.'], '', $txt))) {
+                    $remark = $txt;
+                    break;
+                }
+            }
+        }
 
         return [
             'seq_no' => $seqNo ?: null,
             'position_number' => null,
             'full_name' => $fullName,
             'account_name' => $accountName ?: $fullName,
-            'position' => 'ครูตำบล',
+            'position' => $position,
             'level_or_district' => $district,
             'bank_account' => $bankAccount,
             'income_items' => $incomeItems,
@@ -669,6 +881,28 @@ class PayrollImportService
             if ($this->normalizePersonNameForMatch($candidate->name) === $normalizedName) {
                 $user = $candidate;
                 break;
+            }
+        }
+
+        // 1b. Fuzzy fallback within same employee type (same surname + high first-name similarity, e.g. รัฐลีญา vs รัฐชลีญา)
+        if (!$user) {
+            [$pFn, $pLn] = $this->splitPersonFirstLast($parsed['full_name']);
+            if ($pFn !== '' && $pLn !== '') {
+                $bestScore = 0;
+                $bestCand = null;
+                foreach ($candidates as $candidate) {
+                    [$cFn, $cLn] = $this->splitPersonFirstLast($candidate->name);
+                    if ($cLn === $pLn && $cFn !== '') {
+                        similar_text($pFn, $cFn, $pct);
+                        if ($pct > $bestScore) {
+                            $bestScore = $pct;
+                            $bestCand = $candidate;
+                        }
+                    }
+                }
+                if ($bestScore >= 80 && $bestCand) {
+                    $user = $bestCand;
+                }
             }
         }
 
@@ -725,13 +959,15 @@ class PayrollImportService
     {
         $raw = trim(preg_replace('/\s+/u', ' ', $raw));
         return match (true) {
+            str_contains($raw, 'ตกเบิก') && (str_contains($raw, 'ตอบแทน') || str_contains($raw, 'พิเศษ')) => 'ตกเบิกค่าตอบแทนพิเศษ',
+            str_contains($raw, 'ตกเบิก') => 'ตกเบิก',
+            str_contains($raw, 'ค่าจ้าง') => 'ค่าจ้างประจำ',
             str_contains($raw, 'เงินเดือน') => 'เงินเดือน',
-            str_contains($raw, 'เงินตำแหน่ง') => 'เงินประจำตำแหน่ง',
+            str_contains($raw, 'ตำแหน่ง') => 'เงินประจำตำแหน่ง',
             str_contains($raw, 'วิทยฐานะ') => 'ค่าวิทยฐานะ',
             str_contains($raw, 'ค่าครองชีพ') => 'ค่าครองชีพชั่วคราว',
-            str_contains($raw, 'พิเศษ') => 'ค่าตอบแทนพิเศษ',
-            str_contains($raw, 'ตกเบิก') => 'ตกเบิก',
-            str_contains($raw, 'พสร') => 'เงิน พ.ส.ร.',
+            str_contains($raw, 'พิเศษ') => 'เงินค่าตอบแทนพิเศษ',
+            str_contains($raw, 'พสร') || str_contains($raw, 'พ.ส.ร') => 'เงิน พ.ส.ร.',
             str_contains($raw, 'ค่าตอบแทน') => 'เงินค่าตอบแทน',
             default => $raw ?: 'รายได้อื่นๆ',
         };
@@ -741,15 +977,21 @@ class PayrollImportService
     {
         $raw = trim(preg_replace('/\s+/u', ' ', $raw));
         return match (true) {
+            str_contains($raw, 'สมทบ') || str_contains($raw, 'ประกันสังคม') => 'เงินสมทบ 5%',
             str_contains($raw, 'ภาษี') => 'ภาษีหัก ณ ที่จ่าย',
-            str_contains($raw, 'ชพค') => 'ชพค.',
-            str_contains($raw, 'ชพส') => 'ชพส.',
+            str_contains($raw, 'ชพค') || str_contains($raw, 'ช.พ.ค') => 'ชพค.',
+            str_contains($raw, 'ชพส') || str_contains($raw, 'ช.พ.ส') => 'ชพส.',
+            str_contains($raw, 'สหกรณ์อื่น') => 'สหกรณ์อื่น',
             str_contains($raw, 'สหกรณ์') => 'สหกรณ์',
+            str_contains($raw, 'บังคับ') => 'บังคับคดี',
             str_contains($raw, 'ออมสิน') => 'ธ.ออมสิน',
             str_contains($raw, 'อาคาร') => 'ธ.อาคารสงเคราะห์',
             str_contains($raw, 'หนี้ครู') => 'หนี้ครูช่วยราชการ',
-            str_contains($raw, 'ส่วนเพิ่ม') || str_contains($raw, 'กยศ') => 'กยศ./กบข. ส่วนเพิ่ม',
+            str_contains($raw, 'หนี้อื่น') => 'หนี้อื่นๆ',
+            str_contains($raw, 'กยศ') => 'กยศ.',
+            str_contains($raw, 'ส่วนเพิ่ม') => 'กบข. ส่วนเพิ่ม',
             str_contains($raw, 'กบข') => 'กบข.',
+            str_contains($raw, 'กองทุน') => 'กองทุนสำรองเลี้ยงชีพ 3%',
             str_contains($raw, 'กรุงไทย') => 'ธ.กรุงไทย',
             default => $raw ?: 'รายจ่ายอื่นๆ',
         };
@@ -777,6 +1019,14 @@ class PayrollImportService
     protected function normalizePersonNameForMatch(string $name): string
     {
         return preg_replace('/\s+/u', '', trim($name));
+    }
+
+    protected function splitPersonFirstLast(string $name): array
+    {
+        $clean = preg_replace('/\s+/u', ' ', trim($name));
+        $clean = preg_replace('/^(ว่าที่\s*ร้อยตรี(?:หญิง)?|ว่าที่\s*ร\.?ต\.?(?:หญิง)?|นางสาว|น\.?ส\.?|นาง|นาย)\s*/u', '', $clean);
+        $parts = preg_split('/\s+/u', trim($clean));
+        return [$parts[0] ?? '', $parts[1] ?? ''];
     }
 
     protected function cleanIntString(mixed $val): string

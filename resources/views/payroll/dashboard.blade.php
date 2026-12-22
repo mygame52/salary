@@ -185,6 +185,8 @@
                                 <td class="py-3.5 px-4">
                                     @if($batch->employee_type === 'พนักงานราชการ')
                                         <span class="inline-block px-2.5 py-0.5 rounded-full text-xs font-bold bg-blue-100 text-blue-800">พนักงานราชการ</span>
+                                    @elseif($batch->employee_type === 'ลูกจ้างประจำ')
+                                        <span class="inline-block px-2.5 py-0.5 rounded-full text-xs font-bold bg-emerald-100 text-emerald-800">ลูกจ้างประจำ</span>
                                     @else
                                         <span class="inline-block px-2.5 py-0.5 rounded-full text-xs font-bold bg-amber-100 text-amber-900">ข้าราชการ</span>
                                     @endif
@@ -409,6 +411,7 @@
                                 <label class="block text-sm font-semibold text-slate-700 mb-1">ประเภทบุคลากร</label>
                                 <select name="employee_type" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 focus:ring-2 focus:ring-purple-600 outline-none text-sm bg-white">
                                     <option value="ข้าราชการ" selected>ข้าราชการ</option>
+                                    <option value="ลูกจ้างประจำ">ลูกจ้างประจำ</option>
                                     <option value="พนักงานราชการ">พนักงานราชการ</option>
                                 </select>
                             </div>
